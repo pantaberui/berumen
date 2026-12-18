@@ -77,71 +77,72 @@ class PagoService
     /**
      * Registra el comprobante enviado por el ciudadano.
      */
+
     public static function registrarComprobante(
         SolicitudServicio $solicitud,
         UploadedFile $archivo,
         array $datos = []
     ): SolicitudServicioPago {
-        $ruta = null;
+        $ruta = $archivo->store(
+            "tramitanet/pagos/{$solicitud->folio}",
+            'local'
+        );
+
+        if (!$ruta) {
+            throw new RuntimeException(
+                'No fue posible guardar el comprobante.'
+            );
+        }
+
+        $rutaPrivada = 'private:' . $ruta;
 
         try {
-            $ruta = $archivo->store(
-                "tramitanet/pagos/{$solicitud->folio}",
-                'public'
-            );
-
             return DB::transaction(function () use (
                 $solicitud,
                 $archivo,
                 $datos,
-                $ruta
+                $rutaPrivada
             ) {
-                /*
-                 * Buscamos el pago que está esperando comprobante.
-                 */
-                $pago = $solicitud->pagos()
-                    ->whereIn('estatus', [
-                        'pendiente',
-                        'esperando_comprobante',
-                    ])
+                // Bloqueamos la solicitud para evitar intentos simultáneos.
+                $solicitudBloqueada = SolicitudServicio::query()
+                    ->whereKey($solicitud->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+
+                // Consultamos siempre el intento más reciente.
+                $ultimoPago = $solicitudBloqueada->pagos()
                     ->latest()
                     ->lockForUpdate()
                     ->first();
 
-                /*
-                 * Si el pago anterior fue rechazado o no existe,
-                 * generamos un nuevo intento.
-                 */
-                if (!$pago) {
-                    $pago = self::crearPagoInicial($solicitud);
-                }
-
-                /*
-                 * Si por alguna razón ya tenía otro archivo,
-                 * eliminamos el anterior antes de sustituirlo.
-                 */
-                if (
-                    $pago->ruta_archivo &&
-                    $pago->ruta_archivo !== $ruta &&
-                    Storage::disk('public')->exists($pago->ruta_archivo)
+                if (!$ultimoPago) {
+                    // Primera vez que se envía un comprobante.
+                    $pago = self::crearPagoInicial($solicitudBloqueada);
+                } elseif ($ultimoPago->estatus === 'rechazado') {
+                    // Cada rechazo genera un nuevo intento.
+                    $pago = self::crearPagoInicial($solicitudBloqueada);
+                } elseif (
+                    in_array($ultimoPago->estatus, ['pendiente', 'esperando_comprobante'])
+                    && !$ultimoPago->ruta_archivo
                 ) {
-                    Storage::disk('public')->delete($pago->ruta_archivo);
+                    // Reutilizamos únicamente el intento más reciente sin comprobante.
+                    $pago = $ultimoPago;
+                } else {
+                    throw new RuntimeException(
+                        'No se puede enviar otro comprobante mientras el último intento esté en revisión o validado.'
+                    );
                 }
 
                 $pago->update([
                     'estatus' => 'en_revision',
-
-                    'ruta_archivo' => $ruta,
+                    'ruta_archivo' => $rutaPrivada,
                     'nombre_original_archivo' =>
                         $archivo->getClientOriginalName(),
-
                     'mime_type' => $archivo->getMimeType(),
                     'tamano_archivo' => $archivo->getSize(),
+                    'fecha_subida' => now(),
 
-                    /*
-                     * Si el ciudadano no captura estos datos,
-                     * conservamos los asignados inicialmente.
-                     */
                     'monto_reportado' =>
                         filled($datos['monto_reportado'] ?? null)
                             ? $datos['monto_reportado']
@@ -151,21 +152,16 @@ class PagoService
                         filled($datos['referencia_reportada'] ?? null)
                             ? $datos['referencia_reportada']
                             : $pago->referencia_reportada,
-             
 
-                    /*
-                     * Limpiamos datos de una posible revisión anterior.
-                     */
                     'observacion' => null,
                     'fecha_validacion' => null,
                     'user_id' => null,
                 ]);
 
                 CambioEstadoService::ejecutar(
-                    solicitud: $solicitud,
+                    solicitud: $solicitudBloqueada,
                     nuevoEstado: EstadosSolicitud::PAGO_EN_REVISION,
-                    observacion:
-                        'El ciudadano envió un comprobante de pago.',
+                    observacion: 'El ciudadano envió un comprobante de pago.',
                     userId: null,
                     tipoNota: 'pago'
                 );
@@ -173,17 +169,8 @@ class PagoService
                 return $pago->fresh();
             });
         } catch (Throwable $e) {
-            /*
-             * El almacenamiento de archivos no participa en la
-             * transacción SQL. Si falla la base de datos, eliminamos
-             * el archivo para no dejar archivos huérfanos.
-             */
-            if (
-                $ruta &&
-                Storage::disk('public')->exists($ruta)
-            ) {
-                Storage::disk('public')->delete($ruta);
-            }
+            // Si falla la operación, eliminamos únicamente el archivo nuevo.
+            Storage::disk('local')->delete($ruta);
 
             throw $e;
         }

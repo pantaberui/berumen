@@ -13,16 +13,18 @@ use Illuminate\Support\Facades\Crypt;
 use App\Services\TramitaNet\ProximaAccionService;
 use App\Models\SolicitudServicioDocumento;
 use App\Support\TramitaNet\EstadosSolicitud;
+use App\Support\TramitaNet\ValidadorArchivoTramitaNet;
 use App\Services\TramitaNet\CambioEstadoService;
 use App\Models\SolicitudServicioPago;
 use App\Services\TramitaNet\PagoService;
 use App\Models\SolicitudVista;
 
 
+
 class TramitaNetSolicitudAdminController extends Controller
 {
     public function index(Request $request)
-    {   
+    {
 
         $query = SolicitudServicio::with([
             'servicio.institucion',
@@ -181,20 +183,45 @@ class TramitaNetSolicitudAdminController extends Controller
         return back()->with('success', 'Nota agregada correctamente.');
     }
 
+
     public function descargarDocumento(SolicitudServicio $solicitud, SolicitudServicioDato $dato)
     {
         abort_unless($dato->solicitud_servicio_id === $solicitud->id, 404);
         abort_unless($dato->es_archivo && $dato->ruta_archivo, 404);
 
-        if (!Storage::disk('public')->exists($dato->ruta_archivo)) {
-            abort(404, 'Archivo no encontrado.');
+        $ruta = $dato->ruta_archivo;
+
+        abort_unless(
+            is_string($ruta) &&
+            $ruta !== '' &&
+            !str_contains($ruta, '..') &&
+            !str_contains($ruta, '\\'),
+            404,
+            'Ruta de archivo no válida.'
+        );
+
+        if (str_starts_with($ruta, 'private:')) {
+            $disco = 'local';
+            $ruta = substr($ruta, strlen('private:'));
+        } else {
+            $disco = 'public';
         }
 
-        return Storage::disk('public')->download(
-            $dato->ruta_archivo,
-            $dato->nombre_original_archivo
+        abort_unless(
+            Storage::disk($disco)->exists($ruta),
+            404,
+            'Archivo no encontrado.'
+        );
+
+        return Storage::disk($disco)->download(
+            $ruta,
+            basename($dato->nombre_original_archivo),
+            [
+                'X-Content-Type-Options' => 'nosniff',
+            ]
         );
     }
+
 
 
 
@@ -222,17 +249,33 @@ class TramitaNetSolicitudAdminController extends Controller
         $request->validate([
             'titulo' => 'required|string|max:255',
             'tipo' => 'required|string|max:50',
-            'documento' => 'required|file|mimes:pdf,jpg,jpeg,png|max:10240',
+            'documento' => 'required|file',
             'visible_cliente' => 'nullable|boolean',
             'marcar_entregado' => 'nullable|boolean',
         ]);
+
+        try {
+            ValidadorArchivoTramitaNet::validar(
+                archivo: $request->file('documento'),
+                accept: 'pdf,jpg,jpeg,png',
+                tamanoMaximoMb: 10
+            );
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            return back()
+                ->withErrors([
+                    'documento' => $e->validator->errors()->first('archivo'),
+                ])
+                ->withInput();
+        }
 
         $archivo = $request->file('documento');
 
         $ruta = $archivo->store(
             "tramitanet/documentos-generados/{$solicitud->folio}",
-            'public'
+            'local'
         );
+
+        $ruta = 'private:' . $ruta;
 
         SolicitudServicioDocumento::create([
             'solicitud_servicio_id' => $solicitud->id,
@@ -311,29 +354,78 @@ class TramitaNetSolicitudAdminController extends Controller
         );
     }
 
+
     public function verPago(SolicitudServicioPago $pago)
     {
+        $ruta = $pago->ruta_archivo;
+
         abort_unless(
-            Storage::disk('public')->exists($pago->ruta_archivo),
-            404
+            is_string($ruta) &&
+            $ruta !== '' &&
+            !str_contains($ruta, '..') &&
+            !str_contains($ruta, '\\'),
+            404,
+            'Ruta de archivo no válida.'
         );
 
-        return response()->file(
-            Storage::disk('public')->path($pago->ruta_archivo)
+        if (str_starts_with($ruta, 'private:')) {
+            $disco = 'local';
+            $ruta = substr($ruta, strlen('private:'));
+        } else {
+            $disco = 'public';
+        }
+
+        abort_unless(
+            Storage::disk($disco)->exists($ruta),
+            404,
+            'Archivo no encontrado.'
+        );
+
+        return Storage::disk($disco)->response(
+            $ruta,
+            basename($pago->nombre_original_archivo),
+            [
+                'X-Content-Type-Options' => 'nosniff',
+                'Content-Security-Policy' => "default-src 'none'; sandbox",
+            ],
+            'inline'
         );
     }
 
     public function descargarPago(SolicitudServicioPago $pago)
     {
+        $ruta = $pago->ruta_archivo;
+
         abort_unless(
-            Storage::disk('public')->exists($pago->ruta_archivo),
-            404
+            is_string($ruta) &&
+            $ruta !== '' &&
+            !str_contains($ruta, '..') &&
+            !str_contains($ruta, '\\'),
+            404,
+            'Ruta de archivo no válida.'
         );
 
-        return Storage::disk('public')->download(
-            $pago->ruta_archivo,
-            $pago->nombre_original_archivo
+        if (str_starts_with($ruta, 'private:')) {
+            $disco = 'local';
+            $ruta = substr($ruta, strlen('private:'));
+        } else {
+            $disco = 'public';
+        }
+
+        abort_unless(
+            Storage::disk($disco)->exists($ruta),
+            404,
+            'Archivo no encontrado.'
+        );
+
+        return Storage::disk($disco)->download(
+            $ruta,
+            basename($pago->nombre_original_archivo),
+            [
+                'X-Content-Type-Options' => 'nosniff',
+            ]
         );
     }
+
 
 }

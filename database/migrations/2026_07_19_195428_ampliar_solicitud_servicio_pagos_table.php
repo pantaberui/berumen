@@ -37,51 +37,67 @@ return new class extends Migration
         });
 
         /*
-         * Permitir crear el registro del pago antes de que exista
-         * un comprobante.
-         */
-        DB::statement(
-            'ALTER TABLE solicitud_servicio_pagos
-             MODIFY ruta_archivo VARCHAR(255) NULL'
-        );
+        * Permitir crear el registro del pago antes de que exista
+        * un comprobante.
+        */
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement(
+                'ALTER TABLE solicitud_servicio_pagos
+                MODIFY ruta_archivo VARCHAR(255) NULL'
+            );
 
-        DB::statement(
-            'ALTER TABLE solicitud_servicio_pagos
-             MODIFY nombre_original_archivo VARCHAR(255) NULL'
-        );
+            DB::statement(
+                'ALTER TABLE solicitud_servicio_pagos
+                MODIFY nombre_original_archivo VARCHAR(255) NULL'
+            );
 
-        /*
-         * Ampliamos los estados sin perder los registros existentes.
-         */
-        DB::statement("
-            ALTER TABLE solicitud_servicio_pagos
-            MODIFY estatus ENUM(
-                'pendiente',
-                'esperando_comprobante',
-                'comprobante_recibido',
-                'en_revision',
-                'validado',
-                'rechazado',
-                'cancelado'
-            ) NOT NULL DEFAULT 'pendiente'
-        ");
+            /*
+            * Ampliamos los estados sin perder los registros existentes.
+            */
+            DB::statement("
+                ALTER TABLE solicitud_servicio_pagos
+                MODIFY estatus ENUM(
+                    'pendiente',
+                    'esperando_comprobante',
+                    'comprobante_recibido',
+                    'en_revision',
+                    'validado',
+                    'rechazado',
+                    'cancelado'
+                ) NOT NULL DEFAULT 'pendiente'
+            ");
+        } else {
+            Schema::table('solicitud_servicio_pagos', function (Blueprint $table) {
+                $table->string('ruta_archivo')->nullable()->change();
+                $table->string('nombre_original_archivo')->nullable()->change();
+            });
+        }
     }
+
 
     public function down(): void
     {
-        DB::statement("
-            ALTER TABLE solicitud_servicio_pagos
-            MODIFY estatus ENUM(
-                'pendiente',
-                'validado',
-                'rechazado'
-            ) NOT NULL DEFAULT 'pendiente'
-        ");
+        if (DB::getDriverName() === 'mysql') {
+            DB::statement("
+                ALTER TABLE solicitud_servicio_pagos
+                MODIFY estatus ENUM(
+                    'pendiente',
+                    'validado',
+                    'rechazado'
+                ) NOT NULL DEFAULT 'pendiente'
+            ");
+        } else {
+            Schema::table('solicitud_servicio_pagos', function (Blueprint $table) {
+                $table->enum('estatus', [
+                    'pendiente',
+                    'validado',
+                    'rechazado',
+                ])->default('pendiente')->change();
+            });
+        }
 
         Schema::table('solicitud_servicio_pagos', function (Blueprint $table) {
-            $table->dropForeign(
-                ['catalogo_cuenta_bancaria_id']
-            );
+            $table->dropForeign(['catalogo_cuenta_bancaria_id']);
 
             $table->dropColumn([
                 'catalogo_cuenta_bancaria_id',
@@ -95,8 +111,9 @@ return new class extends Migration
         });
 
         /*
-         * No volvemos obligatorios los archivos en down(),
-         * porque podrían existir pagos sin comprobante.
-         */
+        * No volvemos obligatorios los archivos en down(),
+        * porque podrían existir pagos sin comprobante.
+        */
     }
+
 };

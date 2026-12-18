@@ -21,6 +21,7 @@ use InvalidArgumentException;
 use Illuminate\Support\Facades\Log;
 use App\Services\TramitaNet\CambioEstadoService;
 use App\Support\TramitaNet\EstadosSolicitud;
+use App\Support\TramitaNet\ValidadorArchivoTramitaNet;
 
 class TramitaNetSolicitudController extends Controller
 {
@@ -513,6 +514,41 @@ class TramitaNetSolicitudController extends Controller
         }
 
 
+        // Validar todos los archivos antes de crear la solicitud.
+        foreach ($modalidad->campos as $campoServicio) {
+            $campo = $campoServicio->campoMaestro;
+
+            if ($campo->tipo_campo !== 'file') {
+                continue;
+            }
+
+            $nombreCampo = "campos.{$campo->slug}";
+
+            if (!$request->hasFile($nombreCampo)) {
+                continue;
+            }
+
+            $archivo = $request->file($nombreCampo);
+
+            try {
+                ValidadorArchivoTramitaNet::validar(
+                    archivo: $archivo,
+                    accept: $campo->accept ?? '',
+                    tamanoMaximoMb: (float) ($campo->tamano_maximo_mb ?? 5)
+                );
+            } catch (\Illuminate\Validation\ValidationException $e) {
+                return redirect()
+                    ->route('tramitanet.servicio.modalidad', [
+                        $servicio->slug,
+                        $modalidad->slug,
+                    ])
+                    ->withErrors([
+                        $campo->slug => $e->validator->errors()->first('archivo'),
+                    ])
+                    ->withInput();
+            }
+        }
+
 
 
 
@@ -577,17 +613,15 @@ class TramitaNetSolicitudController extends Controller
                     $archivo = $request->file("campos.{$campo->slug}");
 
                     $nombreOriginal = $archivo->getClientOriginalName();
-                    $nombreSeguro = preg_replace(
-                        '/[^A-Za-z0-9._-]/',
-                        '_',
-                        $nombreOriginal
+
+                    // Guardar en el disco privado con nombre aleatorio.
+                    $ruta = $archivo->store(
+                        "tramitanet/solicitudes/{$solicitud->folio}",
+                        'local'
                     );
 
-                    $ruta = $archivo->storeAs(
-                        "tramitanet/solicitudes/{$solicitud->folio}",
-                        $nombreSeguro,
-                        'public'
-                    );
+                    // Identificar que este archivo pertenece al disco privado.
+                    $ruta = 'private:' . $ruta;
 
                     $datos['valor'] = null;
                     $datos['es_archivo'] = true;
@@ -662,7 +696,7 @@ class TramitaNetSolicitudController extends Controller
             ->where('folio', $folio)
             ->firstOrFail();
 
-        $ultimoPago = $solicitud->pagos->first();
+        $ultimoPago = $solicitud->ultimoPago;
 
         $notasVisibles = $solicitud->notas
             ->where('visible_cliente', true);
@@ -782,6 +816,7 @@ class TramitaNetSolicitudController extends Controller
         };
     }
 
+
     public function descargarDocumentoGenerado(string $folio, SolicitudServicioDocumento $documento)
     {
         $solicitud = SolicitudServicio::where('folio', $folio)->firstOrFail();
@@ -789,25 +824,56 @@ class TramitaNetSolicitudController extends Controller
         abort_unless($documento->solicitud_servicio_id === $solicitud->id, 404);
         abort_unless($documento->visible_cliente, 403);
 
-        if (!Storage::disk('public')->exists($documento->ruta_archivo)) {
-            abort(404, 'Archivo no encontrado.');
+        $ruta = $documento->ruta_archivo;
+
+        // Los archivos nuevos se identifican con el prefijo private:.
+        if (str_starts_with($ruta, 'private:')) {
+            $disco = 'local';
+            $ruta = substr($ruta, strlen('private:'));
+        } else {
+            // Compatibilidad con documentos anteriores.
+            $disco = 'public';
         }
 
-        return Storage::disk('public')->download(
-            $documento->ruta_archivo,
-            $documento->nombre_original_archivo
+        abort_unless(
+            Storage::disk($disco)->exists($ruta),
+            404,
+            'Archivo no encontrado.'
+        );
+
+        return Storage::disk($disco)->download(
+            $ruta,
+            basename($documento->nombre_original_archivo),
+            [
+                'X-Content-Type-Options' => 'nosniff',
+            ]
         );
     }
+
 
     public function subirComprobantePago(Request $request, string $folio)
     {
         $solicitud = SolicitudServicio::where('folio', $folio)->firstOrFail();
 
         $request->validate([
-            'comprobante' => 'required|file|mimes:pdf,jpg,jpeg,png|max:10240',
+            'comprobante' => 'required|file',
             'monto_reportado' => 'nullable|numeric|min:0',
             'referencia_reportada' => 'nullable|string|max:50',
         ]);
+
+        try {
+            ValidadorArchivoTramitaNet::validar(
+                archivo: $request->file('comprobante'),
+                accept: 'pdf,jpg,jpeg,png',
+                tamanoMaximoMb: 10
+            );
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            return back()
+                ->withErrors([
+                    'comprobante' => $e->validator->errors()->first('archivo'),
+                ])
+                ->withInput();
+        }
 
         PagoService::registrarComprobante(
             $solicitud,
